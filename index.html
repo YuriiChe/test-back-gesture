@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Back Gesture Test Stand</title>
+<style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        background: #0f172a;
+        color: #e2e8f0;
+        min-height: 100vh;
+        padding: 16px;
+    }
+    .card {
+        background: #1e293b;
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 12px;
+        border: 1px solid #334155;
+    }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    h2 { font-size: 14px; margin: 0 0 8px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px; }
+    .status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+    }
+    .dot {
+        width: 10px; height: 10px;
+        border-radius: 50%;
+        background: #64748b;
+        flex-shrink: 0;
+    }
+    .dot.armed { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .dot.hijacked { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+    .dot.waiting { background: #f59e0b; }
+    .log {
+        background: #0f172a;
+        border-radius: 8px;
+        padding: 12px;
+        font-family: 'SF Mono', Monaco, monospace;
+        font-size: 12px;
+        line-height: 1.6;
+        max-height: 300px;
+        overflow-y: auto;
+        border: 1px solid #334155;
+    }
+    .log-entry { margin-bottom: 4px; word-break: break-all; }
+    .log-time { color: #64748b; }
+    .log-type { color: #38bdf8; }
+    .log-ok { color: #22c55e; }
+    .log-warn { color: #f59e0b; }
+    .log-err { color: #ef4444; }
+    .btn {
+        display: inline-block;
+        padding: 10px 16px;
+        border-radius: 8px;
+        border: none;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        margin-right: 8px;
+        margin-bottom: 8px;
+    }
+    .btn-primary { background: #3b82f6; color: #fff; }
+    .btn-danger { background: #ef4444; color: #fff; }
+    .btn-ghost { background: #334155; color: #e2e8f0; }
+    .info {
+        font-size: 12px;
+        color: #94a3b8;
+        line-height: 1.5;
+    }
+    .highlight {
+        background: #1e293b;
+        border-left: 3px solid #3b82f6;
+        padding: 8px 12px;
+        border-radius: 4px;
+        font-size: 13px;
+        margin-top: 8px;
+    }
+</style>
+</head>
+<body>
+
+<div class="card">
+    <h1>🧪 Back Gesture Test Stand</h1>
+    <div class="info" id="platformInfo">Визначення платформи...</div>
+</div>
+
+<div class="card">
+    <h2>Стан детектора</h2>
+    <div class="status">
+        <span class="dot waiting" id="statusDot"></span>
+        <span id="statusText">Очікування user gesture...</span>
+    </div>
+    <div class="highlight" id="hint">
+        Зробіть дотик / скрол / клік на сторінці, щоб «озброїти» пастку.
+    </div>
+</div>
+
+<div class="card">
+    <h2>Керування</h2>
+    <button class="btn btn-primary" id="btnArm">Озброїти вручну</button>
+    <button class="btn btn-danger" id="btnReset">Скинути</button>
+    <button class="btn btn-ghost" id="btnClearLog">Очистити лог</button>
+</div>
+
+<div class="card">
+    <h2>Лог подій</h2>
+    <div class="log" id="log"></div>
+</div>
+
+<div class="card">
+    <h2>Як тестувати</h2>
+    <div class="info">
+        <strong>iOS Safari:</strong> свайп від лівого краю екрана → має спрацювати перехоплення.<br>
+        <strong>Android Chrome:</strong> системна кнопка «назад» або жест свайпу → перехоплення.<br>
+        <strong>Chrome DevTools:</strong> емуляція мобільного пристрою, потім кнопка «назад» у браузері.
+    </div>
+</div>
+
+<script>
+(function () {
+    'use strict';
+
+    // ============================================================
+    // MobileBackGestureDetector (із попереднього повідомлення)
+    // ============================================================
+    class MobileBackGestureDetector {
+        constructor(onExit, options = {}) {
+            this.onExit = onExit;
+            this.options = {
+                trapDepth: 2,
+                armDelay: 0,
+                requireGesture: true,
+                minDwellTime: 800,
+                onArmed: null,
+                onRestore: null,
+                ...options
+            };
+
+            this.armed = false;
+            this.hijacked = false;
+            this.enteredAt = Date.now();
+            this._armedAt = null;
+            this._listeners = [];
+            this._init();
+        }
+
+        _init() {
+            if (!this.options.requireGesture) {
+                this._scheduleArm();
+            } else {
+                const gestureEvents = ['touchstart', 'click', 'keydown', 'scroll'];
+                const onGesture = () => {
+                    this._cleanupGestureListeners();
+                    this._scheduleArm();
+                };
+
+                gestureEvents.forEach(evt => {
+                    const handler = () => onGesture();
+                    document.addEventListener(evt, handler, { once: true, passive: true });
+                    this._listeners.push({ target: document, evt, handler });
+                });
+            }
+
+            this._popstateHandler = (e) => {
+                if (!this.armed || this.hijacked) return;
+
+                const dwell = Date.now() - this.enteredAt;
+                if (dwell < this.options.minDwellTime) {
+                    this._restoreTrap();
+                    return;
+                }
+
+                this.hijacked = true;
+                this.onExit({
+                    type: 'back_gesture',
+                    confidence: 1.0,
+                    dwell,
+                    platform: this._detectPlatform()
+                });
+            };
+
+            window.addEventListener('popstate', this._popstateHandler);
+
+            this._pageshowHandler = (e) => {
+                if (e.persisted && !this.hijacked) {
+                    this._restoreTrap();
+                    if (this.options.onRestore) this.options.onRestore();
+                }
+            };
+            window.addEventListener('pageshow', this._pageshowHandler);
+
+            this._pagehideHandler = (e) => {
+                if (!e.persisted && !this.hijacked) {
+                    // Сторінка закривається — нічого не можемо зробити
+                }
+            };
+            window.addEventListener('pagehide', this._pagehideHandler);
+        }
+
+        _scheduleArm() {
+            const delay = this.options.armDelay;
+            if (delay > 0) {
+                this._armTimer = setTimeout(() => this._arm(), delay);
+            } else {
+                this._arm();
+            }
+        }
+
+        _arm() {
+            if (this.armed) return;
+            this.armed = true;
+            this._armedAt = Date.now();
+
+            for (let i = 0; i < this.options.trapDepth; i++) {
+                history.pushState({ __exitTrap: i }, '', location.href);
+            }
+
+            if (this.options.onArmed) this.options.onArmed();
+        }
+
+        _restoreTrap() {
+            if (this.hijacked) return;
+            for (let i = 0; i < this.options.trapDepth; i++) {
+                history.pushState({ __exitTrap: 'restore' }, '', location.href);
+            }
+        }
+
+        _cleanupGestureListeners() {
+            this._listeners.forEach(({ target, evt, handler }) => {
+                target.removeEventListener(evt, handler);
+            });
+            this._listeners = [];
+        }
+
+        _detectPlatform() {
+            const ua = navigator.userAgent;
+            if (/iPhone|iPad|iPod/.test(ua)) return 'ios';
+            if (/Android/.test(ua)) return 'android';
+            return 'other';
+        }
+
+        destroy() {
+            this._cleanupGestureListeners();
+            clearTimeout(this._armTimer);
+            window.removeEventListener('popstate', this._popstateHandler);
+            window.removeEventListener('pageshow', this._pageshowHandler);
+            window.removeEventListener('pagehide', this._pagehideHandler);
+        }
+    }
+
+    // ============================================================
+    // UI + логування
+    // ============================================================
+    const logEl = document.getElementById('log');
+    const statusDot = document.getElementById('statusDot');
+    const statusText = document.getElementById('statusText');
+    const hintEl = document.getElementById('hint');
+    const platformInfo = document.getElementById('platformInfo');
+
+    function log(type, message, cls = '') {
+        const now = new Date();
+        const time = now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+        const entry = document.createElement('div');
+        entry.className = 'log-entry';
+        entry.innerHTML = `<span class="log-time">[${time}]</span> ` +
+                          `<span class="log-type">${type}</span> ` +
+                          `<span class="${cls}">${message}</span>`;
+        logEl.appendChild(entry);
+        logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setStatus(state, text) {
+        statusDot.className = 'dot ' + state;
+        statusText.textContent = text;
+    }
+
+    // Визначення платформи
+    const ua = navigator.userAgent;
+    let platform = 'other';
+    if (/iPhone|iPad|iPod/.test(ua)) platform = 'ios';
+    else if (/Android/.test(ua)) platform = 'android';
+    platformInfo.textContent = `Платформа: ${platform} | UA: ${ua.slice(0, 80)}...`;
+
+    // ============================================================
+    // Ініціалізація детектора
+    // ============================================================
+    let detector = null;
+
+    function initDetector() {
+        if (detector) detector.destroy();
+
+        detector = new MobileBackGestureDetector(
+            (signal) => {
+                setStatus('hijacked', 'ПЕРЕХОПЛЕНО!');
+                log('EXIT', `back_gesture | dwell=${signal.dwell}ms | platform=${signal.platform}`, 'log-err');
+                hintEl.textContent = 'Перехоплено! У реальному сценарії тут було б location.replace(exitUrl).';
+                hintEl.style.borderLeftColor = '#ef4444';
+
+                // Для тесту — не перенаправляємо, а показуємо повідомлення
+                // У продакшені: location.replace('https://exit-page.example.com');
+            },
+            {
+                trapDepth: 2,
+                requireGesture: true,
+                minDwellTime: 800,
+                onArmed: () => {
+                    setStatus('armed', 'Пастка озброєна');
+                    log('ARM', `pushState x2 | history.length=${history.length}`, 'log-ok');
+                    hintEl.textContent = 'Пастка озброєна. Тепер натисніть «назад» або свайпніть від лівого краю.';
+                    hintEl.style.borderLeftColor = '#22c55e';
+                },
+                onRestore: () => {
+                    log('RESTORE', 'Пастка відновлена з bfcache', 'log-warn');
+                }
+            }
+        );
+
+        log('INIT', `Детектор ініціалізовано | platform=${platform}`, 'log-ok');
+    }
+
+    // ============================================================
+    // Кнопки керування
+    // ============================================================
+    document.getElementById('btnArm').addEventListener('click', () => {
+        if (detector && !detector.armed) {
+            detector._arm();
+        } else {
+            log('WARN', 'Вже озброєно або детектор не існує', 'log-warn');
+        }
+    });
+
+    document.getElementById('btnReset').addEventListener('click', () => {
+        log('RESET', 'Скидання детектора...', 'log-warn');
+        setStatus('waiting', 'Очікування user gesture...');
+        hintEl.textContent = 'Зробіть дотик / скрол / клік на сторінці, щоб «озброїти» пастку.';
+        hintEl.style.borderLeftColor = '#3b82f6';
+        initDetector();
+    });
+
+    document.getElementById('btnClearLog').addEventListener('click', () => {
+        logEl.innerHTML = '';
+    });
+
+    // ============================================================
+    // Старт
+    // ============================================================
+    initDetector();
+
+    // Логування popstate для діагностики
+    window.addEventListener('popstate', (e) => {
+        log('POPSTATE', `state=${JSON.stringify(e.state)} | history.length=${history.length}`, 'log-warn');
+    });
+
+    // Логування pageshow/pagehide для діагностики
+    window.addEventListener('pageshow', (e) => {
+        log('PAGESHOW', `persisted=${e.persisted}`, e.persisted ? 'log-warn' : 'log-ok');
+    });
+    window.addEventListener('pagehide', (e) => {
+        log('PAGEHIDE', `persisted=${e.persisted}`, e.persisted ? 'log-warn' : 'log-err');
+    });
+
+})();
+</script>
+</body>
+</html>
